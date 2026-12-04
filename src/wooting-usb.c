@@ -55,6 +55,7 @@
 #define WOOTING_UWU_PID 0x1500
 #define WOOTING_UWU_RGB_PID 0x1510
 #define WOOTING_80HE_PID 0x1400
+#define WOOTING_80HE_PLUS_PID 0x1410
 
 #define CFG_USAGE_PAGE 0x1337
 #define CFG_V3_USAGE_PAGE 0xFF55
@@ -222,6 +223,11 @@ static void set_meta_wooting_80he(WOOTING_USB_META *device_meta) {
   device_meta->led_index_max = WOOTING_TWO_KEY_CODE_LIMIT;
   device_meta->v2_interface = true;
   device_meta->uses_small_packets = false;
+}
+
+static void set_meta_wooting_80he_plus(WOOTING_USB_META *device_meta) {
+  set_meta_wooting_80he(device_meta);
+  device_meta->model = "Wooting 80HE+";
 }
 
 static void set_meta_wooting_60hev2(WOOTING_USB_META *device_meta) {
@@ -393,6 +399,11 @@ bool wooting_usb_find_keyboard() {
   if (PID_ALT_CHECK(WOOTING_80HE_PID)) {
     DEBUG_PRINT("Enumerate on Wooting 80HE Successful\n");
     walk_hid_devices(hid_info, set_meta_wooting_80he);
+  }
+
+  if (PID_ALT_CHECK(WOOTING_80HE_PLUS_PID)) {
+    DEBUG_PRINT("Enumerate on Wooting 80HE+ Successful\n");
+    walk_hid_devices(hid_info, set_meta_wooting_80he_plus);
   }
   
   if (PID_ALT_CHECK(WOOTING_60HEV2_PID)) {
