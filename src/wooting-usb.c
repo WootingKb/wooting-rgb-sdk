@@ -71,6 +71,25 @@ static hid_device *keyboard_handle_array[WOOTING_MAX_RGB_DEVICES];
 static uint8_t connected_keyboards = 0;
 static bool enumerating = false;
 
+// The 80HE light bar uses Wootility's temporary profile preview, apart from
+// the RGB matrix. These command numbers have different meanings for feature
+// and output reports. Never set the save bit on a light-bar output report.
+#define LIGHTBAR_ACTIVE_PROFILE 0x0B
+#define LIGHTBAR_READ_PROFILE 0x42
+#define LIGHTBAR_PREVIEW_PROFILE 0x20
+#define LIGHTBAR_PROFILE_MAX (WOOTING_V3_RESPONSE_SIZE - 6)
+
+typedef struct {
+  size_t original_size;
+  uint8_t original[LIGHTBAR_PROFILE_MAX];
+  uint8_t slot;
+  uint8_t colors[WOOTING_LIGHTBAR_LEDS * 3];
+  bool pending;
+  bool colors_sent;
+} LIGHTBAR_OVERRIDE;
+
+static LIGHTBAR_OVERRIDE lightbar_overrides[WOOTING_MAX_RGB_DEVICES];
+
 static void debug_print_buffer(uint8_t *buff, size_t len);
 
 static uint16_t getCrc16ccitt(const uint8_t *buffer, uint16_t size) {
@@ -259,11 +278,231 @@ bool wooting_usb_use_multi_report(void)
   return wooting_usb_meta->uses_multi_report;
 }
 
+static int lightbar_read(uint8_t command, uint8_t slot, uint8_t *body,
+                         size_t capacity) {
+  const uint8_t request[] = {1, 0xD1, 0xDA, command, slot, 0, 0, 0};
+  int sent = hid_send_feature_report(keyboard_handle, request, sizeof(request));
+  if (sent != (int)sizeof(request)) {
+    if (sent < 0) {
+      wooting_usb_disconnect(true);
+    }
+    return -1;
+  }
+  uint8_t reply[WOOTING_V3_REPORT_SIZE];
+  for (int attempt = 0; attempt < 12; ++attempt) {
+    int size = hid_read_timeout(keyboard_handle, reply, sizeof(reply), 60);
+    if (size < 0) {
+      wooting_usb_disconnect(true);
+      return -1;
+    }
+    if (size < 6) {
+      continue;
+    }
+    int offset = reply[0] == 0xD1 ? 0 : 1;
+    const uint8_t *header = &reply[offset];
+    if (size < offset + 6 || header[0] != 0xD1 || header[1] != 0xDA ||
+        header[2] != command) {
+      continue;
+    }
+    size_t length = header[4] | ((size_t)header[5] << 8);
+    if (header[3] != 0x88 || length > capacity ||
+        length > (size_t)(size - offset - 6)) {
+      return -1;
+    }
+    memcpy(body, header + 6, length);
+    return (int)length;
+  }
+  return -1;
+}
+
+static bool lightbar_preview(hid_device *handle, uint8_t slot,
+                             const uint8_t *profile, size_t length,
+                             bool disconnecting) {
+  const size_t report_sizes[] = {32, 62, 254, 510, 1022, 2046};
+  uint8_t report[WOOTING_V3_REPORT_SIZE] = {0};
+  size_t index = 0;
+  while (index < sizeof(report_sizes) / sizeof(report_sizes[0]) &&
+         length + 6 > report_sizes[index]) {
+    ++index;
+  }
+  if (index == sizeof(report_sizes) / sizeof(report_sizes[0])) {
+    return false;
+  }
+  report[0] = (uint8_t)(index + 1);
+  report[1] = 0xD1;
+  report[2] = 0xDA;
+  report[3] = LIGHTBAR_PREVIEW_PROFILE;
+  report[4] = slot << 1; // RAM only. Bit zero would save to flash.
+  report[5] = (uint8_t)length;
+  report[6] = (uint8_t)(length >> 8);
+  memcpy(&report[7], profile, length);
+  size_t report_size = report_sizes[index] + 1;
+  int written = hid_write(handle, report, report_size);
+  if (written < 0) {
+    if (!disconnecting) {
+      wooting_usb_disconnect(true);
+    }
+    return false;
+  }
+  // Windows HIDAPI can pad the write to the longest output report and
+  // return the padded byte count. A short write still indicates failure.
+  return written >= (int)report_size;
+}
+
+static bool read_varint(const uint8_t **cursor, const uint8_t *end,
+                        uint64_t *value) {
+  *value = 0;
+  for (unsigned shift = 0; shift < 64 && *cursor < end; shift += 7) {
+    uint8_t byte = *(*cursor)++;
+    if (shift == 63 && byte > 1) {
+      return false;
+    }
+    *value |= (uint64_t)(byte & 127) << shift;
+    if (!(byte & 128)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Prepare the restoration payload before touching the live bar. Firmware
+// ignores disabled previews; an enabled empty preview gives a disabled bar
+// its original dark appearance. The inherit flag hands back to the global bar.
+static bool lightbar_capture(LIGHTBAR_OVERRIDE *bar, uint8_t slot) {
+  int length = lightbar_read(LIGHTBAR_READ_PROFILE, slot, bar->original,
+                             sizeof(bar->original));
+  if (length < 0) {
+    return false;
+  }
+  const uint8_t *cursor = bar->original;
+  const uint8_t *end = cursor + length;
+  bool enabled = false, inherit = false;
+  while (cursor < end) {
+    uint64_t tag, value, skip = 0;
+    if (!read_varint(&cursor, end, &tag) || (tag >> 3) == 0) {
+      return false;
+    }
+    switch (tag & 7) {
+    case 0:
+      if (!read_varint(&cursor, end, &value)) {
+        return false;
+      }
+      if ((tag >> 3) == 1) enabled = value != 0;
+      if ((tag >> 3) == 3) inherit = value != 0;
+      break;
+    case 1: skip = 8; break;
+    case 2:
+      if (!read_varint(&cursor, end, &skip)) return false;
+      break;
+    case 5: skip = 4; break;
+    default: return false;
+    }
+    if (skip > (uint64_t)(end - cursor)) {
+      return false;
+    }
+    cursor += (size_t)skip;
+  }
+  bar->original_size = (size_t)length;
+  if (!enabled || inherit) {
+    const uint8_t restore[] = {0x08, 1, 0x18, enabled && inherit};
+    memcpy(bar->original, restore, sizeof(restore));
+    bar->original_size = sizeof(restore);
+  }
+  bar->slot = slot;
+  return true;
+}
+
+static bool lightbar_restore(hid_device *handle, LIGHTBAR_OVERRIDE *bar,
+                             bool disconnecting) {
+  if (bar->pending) {
+    bar->colors_sent = false;
+    if (!lightbar_preview(handle, bar->slot, bar->original,
+                          bar->original_size, disconnecting)) {
+      return false;
+    }
+    bar->pending = false;
+  }
+  return true;
+}
+
+static bool lightbar_supported(void) {
+  return wooting_usb_find_keyboard() &&
+         wooting_usb_meta->device_type == DEVICE_KEYBOARD_80 &&
+         wooting_usb_use_multi_report();
+}
+
+bool wooting_usb_reset_lightbar(void) {
+  return lightbar_supported() && wooting_usb_restore_lightbar_if_pending();
+}
+
+bool wooting_usb_restore_lightbar_if_pending(void) {
+  if (!keyboard_handle) {
+    return true;
+  }
+  LIGHTBAR_OVERRIDE *bar =
+      &lightbar_overrides[wooting_usb_meta - wooting_usb_meta_array];
+  return lightbar_restore(keyboard_handle, bar, false);
+}
+
+bool wooting_usb_set_lightbar_colors(const uint8_t *colors_buffer) {
+  if (!colors_buffer || !lightbar_supported()) {
+    return false;
+  }
+  uint8_t active[8];
+  int active_size =
+      lightbar_read(LIGHTBAR_ACTIVE_PROFILE, 0, active, sizeof(active));
+  // The preview implementation only addresses the four onboard profiles.
+  if (active_size < 1 || active[0] >= 4 || (active_size > 1 && active[1] != 0)) {
+    return false;
+  }
+  LIGHTBAR_OVERRIDE *bar =
+      &lightbar_overrides[wooting_usb_meta - wooting_usb_meta_array];
+  if (bar->pending && bar->slot != active[0] &&
+      !lightbar_restore(keyboard_handle, bar, false)) {
+    return false;
+  }
+  if (bar->colors_sent &&
+      memcmp(bar->colors, colors_buffer, sizeof(bar->colors)) == 0) {
+    return true;
+  }
+  if (!bar->pending && !lightbar_capture(bar, active[0])) {
+    return false;
+  }
+
+  // One LEDBarProfile layer with a solidLightbarPerLed effect (field 7).
+  // The colors are packed RGB bytes, followed by the inclusive LED range.
+  const uint8_t prefix[] = {
+      0x08, 1,                         // enabled
+      0x12, sizeof(bar->colors) + 10,  // layer
+      0x3A, sizeof(bar->colors) + 8,   // per-LED effect
+      0x0A, sizeof(bar->colors)        // colors
+  };
+  const uint8_t suffix[] = {
+      0x12, 4, 0x08, 0, 0x10, WOOTING_LIGHTBAR_LEDS - 1,
+      0x18, 0, 0x20, 0xFF, 0x01  // no inheritance, full brightness
+  };
+  uint8_t profile[sizeof(prefix) + sizeof(bar->colors) + sizeof(suffix)];
+  memcpy(profile, prefix, sizeof(prefix));
+  memcpy(profile + sizeof(prefix), colors_buffer, sizeof(bar->colors));
+  memcpy(profile + sizeof(prefix) + sizeof(bar->colors), suffix, sizeof(suffix));
+
+  bar->pending = true;
+  bar->colors_sent = lightbar_preview(keyboard_handle, bar->slot, profile,
+                                      sizeof(profile), false);
+  if (bar->colors_sent) {
+    memcpy(bar->colors, colors_buffer, sizeof(bar->colors));
+  }
+  return bar->colors_sent;
+}
+
 void wooting_usb_disconnect(bool trigger_cb) {
   DEBUG_PRINT("Keyboard disconnected\n");
   for (uint8_t i = 0; i < connected_keyboards; i++) {
     reset_meta(&wooting_usb_meta_array[i]);
     if (keyboard_handle_array[i]) {
+      // Best effort only. A failed restore must not reenter disconnect.
+      lightbar_restore(keyboard_handle_array[i], &lightbar_overrides[i], true);
+      memset(&lightbar_overrides[i], 0, sizeof(lightbar_overrides[i]));
       hid_close(keyboard_handle_array[i]);
       keyboard_handle_array[i] = keyboard_handle = NULL;
     }

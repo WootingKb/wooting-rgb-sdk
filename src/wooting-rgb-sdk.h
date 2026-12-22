@@ -132,6 +132,32 @@ This functions return true (1) if the colour is reset.
 WOOTINGRGBSDK_API bool wooting_rgb_direct_reset_key(uint8_t row,
                                                     uint8_t column);
 
+/** @brief Immediately set all ten LEDs on the selected 80HE light bar.
+ *
+ * This temporary override leaves the saved profile and key buffer unchanged.
+ * @ingroup API
+ * @param colors_buffer 30 bytes in LED order (R0, G0, B0, ... R9, G9, B9).
+ * @returns false for NULL, unsupported devices or profiles, or I/O errors.
+ */
+WOOTINGRGBSDK_API bool wooting_rgb_direct_set_lightbar_colors(
+    const uint8_t *colors_buffer);
+
+/** @brief Immediately apply one RGB color to all ten LEDs.
+ * @ingroup API
+ * @returns The result of wooting_rgb_direct_set_lightbar_colors.
+ */
+WOOTINGRGBSDK_API bool wooting_rgb_direct_set_lightbar(uint8_t red,
+                                                      uint8_t green,
+                                                      uint8_t blue);
+
+/** @brief Restore the selected light bar without releasing key RGB.
+ * RGB reset and close also restore any active light bar override.
+ * @ingroup API
+ * @returns true on a supported keyboard if restored or no override was active.
+ * Returns false if no keyboard is found, the device is unsupported or I/O fails.
+ */
+WOOTINGRGBSDK_API bool wooting_rgb_direct_reset_lightbar(void);
+
 /** @brief Send the colors from the color array to the keyboard.
 
 This function will send the changes made with the wooting_rgb_array single and

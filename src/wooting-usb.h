@@ -82,6 +82,7 @@ typedef struct _KeyboardMatrixID {
 
 #define WOOTING_RGB_ROWS 6
 #define WOOTING_RGB_COLS 21
+#define WOOTING_LIGHTBAR_LEDS 10
 #define WOOTING_ONE_RGB_COLS 17
 #define WOOTING_TWO_RGB_COLS 21
 
@@ -100,6 +101,9 @@ void wooting_usb_set_disconnected_cb(void_cb cb);
 void wooting_usb_disconnect(bool trigger_cb);
 
 bool wooting_usb_find_keyboard(void);
+bool wooting_usb_set_lightbar_colors(const uint8_t *colors_buffer);
+bool wooting_usb_reset_lightbar(void);
+bool wooting_usb_restore_lightbar_if_pending(void);
 
 WOOTING_USB_META *wooting_usb_get_meta(void);
 

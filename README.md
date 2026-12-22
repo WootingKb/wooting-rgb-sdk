@@ -100,6 +100,14 @@ For examples check out the [wootdev website](https://dev.wooting.io).
 Keyboard matrix with rows and columns:
 ![Keyboard Matrix Row Columns](resources/keyboard-matrix-rows-columns.png)
 
+### Wooting 80HE
+
+The 80HE light bar is separate from the keyboard RGB matrix. On multi-report
+firmware, pass a 30-byte RGB buffer (`R0, G0, B0, …, R9, G9, B9`) to
+`wooting_rgb_direct_set_lightbar_colors` or use `wooting_rgb_direct_set_lightbar`
+for one color. Both apply immediately. Use `wooting_rgb_direct_reset_lightbar`
+to restore the bar without affecting key lighting.
+
 ### Wooting UwU
 
 ![Wooting UwU RGB Matrix](resources/uwu-matrix.png)
