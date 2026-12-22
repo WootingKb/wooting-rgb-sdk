@@ -104,7 +104,14 @@ void wooting_rgb_set_disconnected_cb(void_cb cb) {
 }
 
 bool wooting_rgb_reset_rgb() {
-  return wooting_usb_send_feature(WOOTING_RESET_ALL_COMMAND, 0, 0, 0, 0);
+  bool restored_bar = wooting_usb_restore_lightbar_if_pending();
+  // A hard HID error closes the handles. Avoid opening a new session here.
+  if (!restored_bar && !wooting_usb_device_count()) {
+    return false;
+  }
+  bool restored_keys =
+      wooting_usb_send_feature(WOOTING_RESET_ALL_COMMAND, 0, 0, 0, 0);
+  return restored_bar && restored_keys;
 }
 
 bool wooting_rgb_close() {
@@ -195,6 +202,24 @@ bool wooting_rgb_direct_reset_key(uint8_t row, uint8_t column) {
                                       keyCode);
     }
   }
+}
+
+bool wooting_rgb_direct_set_lightbar_colors(const uint8_t *colors_buffer) {
+  return wooting_usb_set_lightbar_colors(colors_buffer);
+}
+
+bool wooting_rgb_direct_set_lightbar(uint8_t red, uint8_t green, uint8_t blue) {
+  uint8_t colors[WOOTING_LIGHTBAR_LEDS * 3];
+  for (size_t i = 0; i < WOOTING_LIGHTBAR_LEDS; ++i) {
+    colors[3 * i] = red;
+    colors[3 * i + 1] = green;
+    colors[3 * i + 2] = blue;
+  }
+  return wooting_rgb_direct_set_lightbar_colors(colors);
+}
+
+bool wooting_rgb_direct_reset_lightbar(void) {
+  return wooting_usb_reset_lightbar();
 }
 
 void wooting_rgb_array_auto_update(bool auto_update) {
